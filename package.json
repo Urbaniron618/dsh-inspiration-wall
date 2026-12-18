@@ -1,0 +1,50 @@
+{
+  "name": "dsh-inspiration-wall",
+  "version": "0.1.0",
+  "private": true,
+  "description": "灵感妙记墙：把一闪而过的念头贴在墙上，一键整理成完整、可执行的 AI 提示词。",
+  "author": "Urbaniron618",
+  "license": "UNLICENSED",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Urbaniron618/dsh-inspiration-wall.git"
+  },
+  "homepage": "https://github.com/Urbaniron618/dsh-inspiration-wall#readme",
+  "bugs": {
+    "url": "https://github.com/Urbaniron618/dsh-inspiration-wall/issues"
+  },
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": {
+      "default": "./client.js"
+    },
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/en.json",
+    "locale/zh.json",
+    "icon.svg",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-runtime"
+      ]
+    }
+  }
+}

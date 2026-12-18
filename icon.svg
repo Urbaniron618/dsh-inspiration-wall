@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="灵感妙记墙">
+  <rect x="4" y="4" width="56" height="56" rx="15" fill="#d99a3f"/>
+  <g transform="rotate(-6 32 34)">
+    <rect x="17" y="14" width="34" height="38" rx="4" fill="#2c251d" opacity=".16"/>
+    <rect x="15" y="12" width="34" height="38" rx="4" fill="#fbf2d8"/>
+    <path d="M22 22h20M22 29h20M22 36h13" stroke="#7a6a52" stroke-width="2.2" stroke-linecap="round" opacity=".62"/>
+    <rect x="25" y="7" width="14" height="8" rx="2" fill="#f3d79a" opacity=".92"/>
+  </g>
+  <path d="M46.5 10.5l1.6 4.2 4.2 1.6-4.2 1.6-1.6 4.2-1.6-4.2-4.2-1.6 4.2-1.6z" fill="#fff8e5"/>
+</svg>

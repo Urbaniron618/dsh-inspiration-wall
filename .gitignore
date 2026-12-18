@@ -1,0 +1,12 @@
+# Development scratch (asar extraction / offline tests / review screenshots)
+.scratch/
+
+# Dependencies and local tooling
+node_modules/
+*.log
+
+# OS / editor junk
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

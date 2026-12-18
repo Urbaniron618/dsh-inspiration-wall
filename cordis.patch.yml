@@ -1,0 +1,10 @@
+# dsh-inspiration-wall bundle patch
+#
+# Installed through the Plugin Manager (`plugin_manager install_bundle`), the
+# bundle declaration appends this package to the profile's bundle stack. This
+# patch inserts the single Host plugin row; the entry `name` must equal the
+# package name so client-modules resolves ./client and serves it at
+# /plugins/dsh-inspiration-wall/client.js.
+- insert:
+    - id: inspiration-wall
+      name: 'dsh-inspiration-wall'
