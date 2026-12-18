@@ -889,10 +889,10 @@ window.__ModuleLoader__.load({
           type: 'button', className: 'iw-tool' + (note.pinned ? ' is-on' : ''), title: note.pinned ? M.unpin : M.pin,
           'aria-label': note.pinned ? M.unpin : M.pin, 'aria-pressed': !!note.pinned,
           onClick: function () { props.patch(note.id, { pinned: !note.pinned, updatedAt: nowIso() }) },
-        }, h(Icon, { name: 'pin', size: 15 })),
-        h('button', { type: 'button', className: 'iw-tool', title: M.editTip, 'aria-label': M.edit, onClick: beginEdit }, h(Icon, { name: 'edit', size: 15 })),
-        h('button', { type: 'button', className: 'iw-tool', title: M.archiveNote, 'aria-label': M.archiveNote, onClick: function () { props.archive(note.id) } }, h(Icon, { name: 'archive', size: 15 })),
-        h('button', { type: 'button', className: 'iw-tool iw-tool-danger', title: M.delete, 'aria-label': M.delete, onClick: function () { props.remove(note.id) } }, h(Icon, { name: 'trash', size: 15 })))
+        }, h(Icon, { name: 'pin', size: 14 })),
+        h('button', { type: 'button', className: 'iw-tool', title: M.editTip, 'aria-label': M.edit, onClick: beginEdit }, h(Icon, { name: 'edit', size: 14 })),
+        h('button', { type: 'button', className: 'iw-tool', title: M.archiveNote, 'aria-label': M.archiveNote, onClick: function () { props.archive(note.id) } }, h(Icon, { name: 'archive', size: 14 })),
+        h('button', { type: 'button', className: 'iw-tool iw-tool-danger', title: M.delete, 'aria-label': M.delete, onClick: function () { props.remove(note.id) } }, h(Icon, { name: 'trash', size: 14 })))
 
       var tagRow = (tags.length || tagEditing || editing) ? h('div', { className: 'iw-tags' },
         tags.map(function (tag) {
@@ -2616,14 +2616,15 @@ window.__ModuleLoader__.load({
 }
 .iw-dragging-body, .iw-dragging-body * { cursor: grabbing !important; user-select: none !important; }
 .iw-note.iw-is-new { animation: iw-pop .4s cubic-bezier(.2, .85, .3, 1.15) both; }
-.iw-note-head { display: flex; align-items: center; gap: 6px; min-height: 22px; }
-.iw-note-date { font-size: 11px; color: var(--iw-note-soft); letter-spacing: .01em; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.iw-note-head { display: flex; align-items: center; gap: 4px; min-height: 22px; min-width: 0; }
+.iw-note-date { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 11px; color: var(--iw-note-soft); letter-spacing: .01em; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .iw-badge { display: inline-flex; align-items: center; gap: 3px; padding: 1px 6px; border-radius: 99px; font-size: 10px; font-weight: 600; line-height: 1.6; letter-spacing: .01em; white-space: nowrap; }
 .iw-badge-done { background: rgba(54, 93, 64, .13); color: #34603d; }
 .iw-badge-pending { background: rgba(147, 87, 28, .13); color: #8a4e17; }
-.iw-note-tools { margin-left: auto; display: flex; gap: 1px; opacity: .85; transition: opacity .15s ease; }
+.iw-note-tools { flex: 0 0 auto; margin-left: auto; display: flex; gap: 0; opacity: .85; transition: opacity .15s ease; }
 .iw-note:hover .iw-note-tools, .iw-note:focus-within .iw-note-tools { opacity: 1; }
-.iw-tool { display: inline-flex; align-items: center; justify-content: center; width: 25px; height: 25px; padding: 0; border: 0; border-radius: 7px; background: transparent; color: var(--iw-note-soft); cursor: pointer; }
+.iw-note-head .iw-badge { flex: 0 0 auto; padding: 0 5px; }
+.iw-tool { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--iw-note-soft); cursor: pointer; }
 .iw-tool:hover { background: rgba(70, 48, 28, .11); color: var(--iw-note-ink); }
 .iw-tool.is-on { color: #a05120; }
 .iw-tool-danger:hover { color: #962d20; background: rgba(154, 45, 32, .1); }
