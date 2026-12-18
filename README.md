@@ -80,3 +80,7 @@
 - `locale/zh.json`、`locale/en.json` — 插件标题与描述。
 - `icon.svg` — 原创便签图标。
 - `.scratch/` — 开发期的解包研究与离线测试脚本，不参与运行时（`package.json` 的 `files` 未包含它）。
+
+## 开源许可
+
+本项目采用 [MIT License](LICENSE) 开源。

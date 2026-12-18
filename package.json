@@ -4,7 +4,7 @@
   "private": true,
   "description": "灵感妙记墙：把一闪而过的念头贴在墙上，一键整理成完整、可执行的 AI 提示词。",
   "author": "Urbaniron618",
-  "license": "UNLICENSED",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "https://github.com/Urbaniron618/dsh-inspiration-wall.git"
