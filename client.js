@@ -24,8 +24,11 @@ window.__ModuleLoader__.load({
     var PANEL_ID = 'inspiration-wall'
     var PANEL_ORDER = 26
     var MAX_TEXT = 40000
+    var GRILL_MAX_ROUNDS = 6
+    var REVISE_MAX_ROUNDS = 3
     var COLORS = ['butter', 'peach', 'rose', 'mint', 'sky']
     var ZH = typeof navigator !== 'undefined' && /^zh/i.test(navigator.language || '')
+    var activeSpeech = null
 
     function T(zh, en) { return ZH ? zh : (en || zh) }
 
@@ -752,6 +755,8 @@ window.__ModuleLoader__.load({
       clock: ['M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z', 'M12 7v5l3 2'],
       restore: ['M4 12a8 8 0 1 0 2.3-5.6', 'M4 4v5h5'],
       undo: ['M9 14L4 9l5-5', 'M4 9h10a6 6 0 0 1 0 12h-4'],
+      mic: ['M12 4a3 3 0 0 0-3 3v5a3 3 0 0 0 6 0V7a3 3 0 0 0-3-3z', 'M5.5 11a6.5 6.5 0 0 0 13 0', 'M12 17.5V21', 'M9 21h6'],
+      stop: ['M7 7h10v10H7z'],
     }
 
     function Icon(props) {
@@ -1021,41 +1026,9 @@ window.__ModuleLoader__.load({
       }
       function regenerate() {
         if (busy) return
-        if (dirty && !window.confirm(T('提示词还有修改没保存，仍要换一版吗？', 'Your prompt edits are unsaved. Generate another draft anyway?'))) return
-        var resolved = resolveModelChoice(props.modelPref, props.models)
-        var payload = {
-          mode: 'generate', text: note.text,
-          skipped: !!note.skippedClarifications,
-        }
-        if (Array.isArray(note.clarifications) && note.clarifications.length) {
-          payload.clarifications = note.clarifications.map(function (item) {
-            return { question: String(item && item.question || ''), answer: String(item && item.answer || '') }
-          })
-        }
-        // A rewrite keeps the answers the user already gave, and shows the
-        // model the previous version so it changes the wording rather than
-        // starting over without the clarifications.
-        if (current && current.text) payload.previous = current.text
-        if (resolved) payload.model = modelPayloadOf(resolved)
-        var ctrl = new AbortController()
-        ctrlRef.current = ctrl
-        setBusy('again'); setErr('')
-        apiJson('/optimize', { method: 'POST', body: JSON.stringify(payload), signal: ctrl.signal })
-          .then(function (data) {
-            if (!aliveRef.current) return
-            setBusy('')
-            if (!data || !data.text) throw new Error(T('模型返回了空内容，请再试一次。', 'The model returned an empty prompt. Please try again.'))
-            var used = resolved ? { provider: resolved.provider, model: resolved.model, label: resolved.label } : { provider: 'unknown', model: 'unknown', label: '' }
-            appendVersion(data.text, used.label, used)
-            setErr('')
-            props.toast(T('已生成新版本', 'A new version is ready'), 'ok')
-          })
-          .catch(function (e) {
-            if (!aliveRef.current) return
-            setBusy('')
-            if (e && e.name === 'AbortError') return
-            setErr((e && e.message) || T('生成失败，请重试', 'Generation failed. Please try again.'))
-          })
+        if (!current || !current.text) { props.toast(T('还没有可以改的提示词。', 'There is no prompt to revise yet.'), 'warn'); return }
+        if (dirty && !window.confirm(T('提示词还有修改没保存。仍要让它先问问你想改哪里吗？', 'Your prompt edits are unsaved. Still let AI ask what you want to change?'))) return
+        if (props.onRevise) props.onRevise(note.id, current.id)
       }
       function pickVersion(v) {
         if (busy) return
@@ -1095,7 +1068,7 @@ window.__ModuleLoader__.load({
               h('button', {
                 type: 'button', className: 'iw-btn iw-btn-ghost', disabled: !!busy, onClick: regenerate,
               }, busy === 'again' ? h('span', { className: 'iw-spin' }) : h(Icon, { name: 'refresh', size: 14 }),
-                busy === 'again' ? T('正在重写…', 'Rewriting…') : T('换一版', 'Another draft')),
+                busy === 'again' ? T('正在重写…', 'Rewriting…') : T('换一版', 'Revise it')),
               h('div', { className: 'iw-grow' }),
               h('button', { type: 'button', className: 'iw-btn iw-btn-ghost', disabled: !draft.trim(), onClick: function () { props.onCopy(draft.trim()) } },
                 h(Icon, { name: 'copy', size: 14 }), T('复制', 'Copy')),
@@ -1120,223 +1093,239 @@ window.__ModuleLoader__.load({
     }
 
     // ---------------------------------------------------------------------
-    // One round of clarifying questions
+    // ---------------------------------------------------------------------
+    // One question at a time — prompt grilling and prompt revision interviews
     // ---------------------------------------------------------------------
 
     function QADialog(props) {
+      return h(InterviewDialog, Object.assign({}, props, { mode: 'grill' }))
+    }
+
+    function InterviewDialog(props) {
+      var mode = props.mode === 'revise' ? 'revise' : 'grill'
+      var isRevise = mode === 'revise'
+      var maxCap = isRevise ? REVISE_MAX_ROUNDS : GRILL_MAX_ROUNDS
       var note = props.note
-      var initialPendingRef = useRef(note.pending || null)
-      var initial = initialPendingRef.current
-      var questionsState = useState(initial ? (initial.questions || []) : []), questions = questionsState[0], setQuestions = questionsState[1]
-      var selInit = {}
-      var otherInit = {}
-      if (initial) {
-        var a0 = initial.answers || {}
-        ;(initial.questions || []).forEach(function (q) {
-          var v = a0[q.id]
-          if (typeof v === 'string' && v.trim()) {
-            if ((q.options || []).indexOf(v) !== -1) selInit[q.id] = v
-            else otherInit[q.id] = v
-          }
-        })
-      }
-      var selState = useState(selInit), sel = selState[0], setSel = selState[1]
-      var otherState = useState(otherInit), other = otherState[0], setOther = otherState[1]
+      var baseVersion = isRevise ? props.currentVersion : null
+      var baseVersionId = baseVersion ? baseVersion.id : ''
+      var pending0 = note.pending
+      var initialPending = pending0 && pending0.flow === mode && pending0.question && pending0.question.question
+        && (!isRevise || pending0.baseVersionId === baseVersionId) ? pending0 : null
+      var initialRef = useRef(initialPending)
+      var initial = initialRef.current
+      var questionState = useState(initial ? initial.question : null), question = questionState[0], setQuestion = questionState[1]
+      var historyState = useState(initial && Array.isArray(initial.history) ? initial.history : []), history = historyState[0], setHistory = historyState[1]
+      var answerState = useState(''), answer = answerState[0], setAnswer = answerState[1]
       var phaseState = useState(initial ? 'qa' : 'loading'), phase = phaseState[0], setPhase = phaseState[1]
+      var roundState = useState(initial ? (initial.round || 1) : 1), round = roundState[0], setRound = roundState[1]
+      var maxState = useState(initial ? Math.min(maxCap, initial.maxRounds || maxCap) : maxCap), maxRounds = maxState[0], setMaxRounds = maxState[1]
       var errState = useState(''), err = errState[0], setErr = errState[1]
-      var busyMsgState = useState(''), busyMsg = busyMsgState[0], setBusyMsg = busyMsgState[1]
+      var busyState = useState(initial ? '' : (isRevise
+        ? T('AI 正在读这一版提示词，想该先从哪里问起…', 'AI is reading this version and thinking where to begin…')
+        : T('AI 正在读你的灵感，想第一个问题…', 'AI is reading your idea and thinking of the first question…'))), busyMsg = busyState[0], setBusyMsg = busyState[1]
       var aliveRef = useRef(true)
       var ctrlRef = useRef(null)
       var noteRef = useRef(note); noteRef.current = note
-      var skipOnceRef = useRef(false)
       var usedModelRef = useRef(null)
+      var retryRef = useRef(null)
+
       useCloseOnEscape(function () { props.onClose() })
       useEffect(function () {
         aliveRef.current = true
-        if (!initialPendingRef.current) assess()
+        if (!initialRef.current) runAsk([], 0)
         return function () { aliveRef.current = false; if (ctrlRef.current) ctrlRef.current.abort() }
       }, [])
 
-      function answersMap(s, o) {
-        var out = {}
-        questions.forEach(function (q) {
-          var custom = o && typeof o[q.id] === 'string' ? o[q.id].trim() : ''
-          var val = custom || (s && s[q.id]) || ''
-          if (val) out[q.id] = val
+      function pairs(hist) {
+        return (hist || []).map(function (item) {
+          return { question: String(item && item.question || ''), answer: String(item && item.answer || '') }
         })
-        return out
       }
-      function request(body, signal) {
-        // Always read the freshest model preference from the parent.
-        return apiJson('/optimize', { method: 'POST', body: JSON.stringify(body), signal: signal })
-      }
-      function modelBody() {
+      function pickModel() {
         var resolved = resolveModelChoice(props.modelPref, props.models)
         usedModelRef.current = resolved ? { provider: resolved.provider, model: resolved.model, label: resolved.label } : null
         return resolved ? modelPayloadOf(resolved) : undefined
       }
-      function finishWithPrompt(data) {
+      function persist(q, hist, roundOut, maxOut) {
+        var resolved = usedModelRef.current
+        var p = {
+          flow: mode,
+          question: { id: (q && q.id) || ('q' + (hist.length + 1)), question: q.question, options: Array.isArray(q.options) ? q.options : [] },
+          history: pairs(hist),
+          round: roundOut || (hist.length + 1),
+          maxRounds: maxOut || maxCap,
+          askedAt: nowIso(),
+        }
+        if (isRevise) p.baseVersionId = baseVersionId
+        if (resolved) p.model = { provider: resolved.provider, model: resolved.model, label: resolved.label }
+        props.patch(noteRef.current.id, { pending: p })
+      }
+      function fail(e, ctrl) {
+        if (!aliveRef.current || ctrl !== ctrlRef.current) return
+        if (e && e.name === 'AbortError') return
+        setErr((e && e.message) || T('没连上模型，请稍后再试。', 'The model could not be reached. Please try again.'))
+        setPhase('error')
+      }
+      function runAsk(hist, count) {
+        if (!aliveRef.current) return
+        if (ctrlRef.current) ctrlRef.current.abort()
+        var ctrl = new AbortController(); ctrlRef.current = ctrl
+        setPhase('loading'); setErr(''); setQuestion(null)
+        setBusyMsg(count === 0
+          ? (isRevise ? T('AI 正在读这一版提示词，想该先从哪里问起…', 'AI is reading this version and thinking where to begin…')
+            : T('AI 正在读你的灵感，想第一个问题…', 'AI is reading your idea and thinking of the first question…'))
+          : T('AI 正在顺着你的回答想下一个问题…', 'AI is thinking of the next question…'))
+        var body = { mode: isRevise ? 'revise-ask' : 'assess', text: noteRef.current.text, clarifications: pairs(hist) }
+        if (isRevise) body.previous = baseVersion ? baseVersion.text : ''
+        var mb = pickModel(); if (mb) body.model = mb
+        retryRef.current = function () { runAsk(hist, count) }
+        apiJson('/optimize', { method: 'POST', body: JSON.stringify(body), signal: ctrl.signal }).then(function (data) {
+          if (!aliveRef.current || ctrlRef.current !== ctrl) return
+          if (data && data.kind === 'ask' && data.question && data.question.question) {
+            var q = data.question
+            var hr = Array.isArray(hist) ? hist : []
+            setHistory(hr)
+            setQuestion(q)
+            setRound(data.round || (hr.length + 1))
+            setMaxRounds(data.maxRounds || maxCap)
+            setAnswer(''); setPhase('qa')
+            persist(q, hr, data.round, data.maxRounds)
+            return
+          }
+          if (data && data.kind === 'ready') { runWrite(Array.isArray(hist) ? hist : [], false); return }
+          throw new Error(T('模型这次没有给出可用的问题，请再试一次。', 'The model did not return a usable question. Please try again.'))
+        }).catch(function (e) { fail(e, ctrl) })
+      }
+      function runWrite(hist, skipped) {
+        if (!aliveRef.current) return
+        if (ctrlRef.current) ctrlRef.current.abort()
+        var ctrl = new AbortController(); ctrlRef.current = ctrl
+        setPhase('generating'); setErr(''); setQuestion(null)
+        var hr = Array.isArray(hist) ? hist : []
+        setBusyMsg(isRevise ? T('正在按你的意见修改提示词…', 'Revising your prompt…') : T('正在把灵感写成完整提示词…', 'Writing your idea into a complete prompt…'))
+        var body = {
+          mode: isRevise ? 'revise' : 'generate', text: noteRef.current.text,
+          clarifications: pairs(hr), skipped: !!skipped,
+        }
+        if (isRevise) body.previous = baseVersion ? baseVersion.text : ''
+        var mb = pickModel(); if (mb) body.model = mb
+        retryRef.current = function () { runWrite(hr, skipped) }
+        apiJson('/optimize', { method: 'POST', body: JSON.stringify(body), signal: ctrl.signal }).then(function (data) {
+          if (!aliveRef.current || ctrlRef.current !== ctrl) return
+          if (!data || !data.text) throw new Error(T('模型返回了空内容，请再试一次。', 'The model returned an empty prompt. Please try again.'))
+          finishWithPrompt(data, hr, skipped)
+        }).catch(function (e) { fail(e, ctrl) })
+      }
+      function finishWithPrompt(data, hist, skipped) {
         var current = noteRef.current
         var versions = current.prompt && Array.isArray(current.prompt.versions) ? current.prompt.versions : []
-        var resolved = resolveModelChoice(props.modelPref, props.models)
-        var model = usedModelRef.current || (data && data.model && data.model.label ? data.model : (resolved ? { provider: resolved.provider, model: resolved.model, label: resolved.label } : { provider: 'unknown', model: 'unknown', label: '' }))
-        if (!data || !data.text) throw new Error(T('模型返回了空内容，请再试一次。', 'The model returned an empty prompt. Please try again.'))
+        var model = usedModelRef.current || { provider: 'unknown', model: 'unknown', label: '' }
         var v = {
           id: uid('v'), text: data.text, createdAt: nowIso(),
           model: { provider: model.provider || 'unknown', model: model.model || 'unknown', label: model.label || '' },
           sourceText: current.text,
         }
-        var ans = answersMap(sel, other)
-        var clar = []
-        questions.forEach(function (q) { if (ans[q.id]) clar.push({ question: q.question, answer: ans[q.id] }) })
-        var skipped = skipOnceRef.current || questions.some(function (q) { return !ans[q.id] })
-        var partial = {
-          prompt: { versions: versions.concat([v]), currentVersionId: v.id },
-          pending: null,
-          clarifications: clar,
-          skippedClarifications: skipped,
-          updatedAt: nowIso(),
+        if (isRevise) {
+          props.patch(current.id, {
+            prompt: { versions: versions.concat([v]), currentVersionId: v.id },
+            pending: null, updatedAt: nowIso(),
+          })
+          props.toast(T('已按你的意见生成新版本', 'A revised version is ready'), 'ok')
+        } else {
+          props.patch(current.id, {
+            prompt: { versions: versions.concat([v]), currentVersionId: v.id },
+            pending: null, clarifications: pairs(hist), skippedClarifications: !!skipped, updatedAt: nowIso(),
+          })
+          props.toast(T('提示词已生成', 'Your prompt is ready'), 'ok')
         }
-        props.patch(current.id, partial)
-        props.toast(T('提示词已生成', 'Your prompt is ready'), 'ok')
         if (props.onDone) props.onDone(current.id)
       }
-      function assess() {
+      function submitAnswer() {
+        if (phase !== 'qa' || !question) return
+        var a = normText(answer).trim()
+        if (!a) { setErr(T('写一句回答，或者点“跳过”直接生成。', 'Write an answer, or skip ahead.')); return }
+        var next = history.concat([{ question: question.question, answer: a.slice(0, 4000) }])
+        setHistory(next); setAnswer(''); setErr(''); setQuestion(null)
+        runAsk(next, next.length)
+      }
+      function skipAll() {
+        if (phase === 'generating' || phase === 'loading') return
+        runWrite(history, true)
+      }
+      function stopBusy() {
         if (ctrlRef.current) ctrlRef.current.abort()
-        var ctrl = new AbortController(); ctrlRef.current = ctrl
-        setPhase('loading'); setErr(''); skipOnceRef.current = false
-        var body = { mode: 'assess', text: noteRef.current.text }
-        var mb = modelBody(); if (mb) body.model = mb
-        request(body, ctrl.signal).then(function (data) {
-          if (!aliveRef.current) return
-          if (data.kind === 'prompt') { finishWithPrompt(data); return }
-          var qs = Array.isArray(data.questions) ? data.questions : []
-          setQuestions(qs)
-          var started = nowIso()
-          var resolved = usedModelRef.current
-          props.patch(noteRef.current.id, {
-            pending: {
-              questions: qs, answers: {}, askedAt: started,
-              model: data.model || (resolved ? { provider: resolved.provider, model: resolved.model, label: resolved.label } : undefined),
-            },
-          })
-          setPhase('qa')
-        }).catch(function (e) {
-          if (!aliveRef.current) return
-          if (e && e.name === 'AbortError') return
-          setErr((e && e.message) || T('没连上模型，请稍后再试。', 'The model could not be reached. Please try again.'))
-          setPhase('error')
-        })
-      }
-      function generate(skipAll) {
-        if (phase === 'generating') return
-        var ctrl = new AbortController(); ctrlRef.current = ctrl
-        var ans = answersMap(sel, other)
-        var empty = questions.every(function (q) { return !ans[q.id] })
-        skipOnceRef.current = !!(skipAll || empty)
-        setPhase('generating'); setErr(''); setBusyMsg(T('正在把灵感写成完整提示词…', 'Writing your idea into a complete prompt…'))
-        var resolved = resolveModelChoice(props.modelPref, props.models)
-        usedModelRef.current = resolved ? { provider: resolved.provider, model: resolved.model, label: resolved.label } : null
-        var clar = []
-        questions.forEach(function (q) { if (ans[q.id]) clar.push({ question: q.question, answer: ans[q.id] }) })
-        var skipped = !!(skipAll || empty)
-        var body = {
-          mode: 'generate', text: noteRef.current.text, clarifications: clar,
-          skipped: skipped,
-        }
-        if (resolved) body.model = modelPayloadOf(resolved)
-        request(body, ctrl.signal).then(function (data) {
-          if (!aliveRef.current) return
-          finishWithPrompt(data)
-        }).catch(function (e) {
-          if (!aliveRef.current) return
-          if (e && e.name === 'AbortError') return
-          setErr((e && e.message) || T('生成失败，答案还在，可以再试一次。', 'Generation failed. Your answers are safe — try again.'))
-          setPhase('qa')
-        })
-      }
-      function updatePersist(nextSel, nextOther) {
-        var ans = answersMap(nextSel, nextOther)
-        var cur = noteRef.current
-        if (cur.pending) props.patch(cur.id, { pending: Object.assign({}, cur.pending, { answers: ans }) })
-      }
-      function choose(q, opt) {
-        var nextSel = Object.assign({}, sel); nextSel[q.id] = opt
-        var nextOther = Object.assign({}, other); nextOther[q.id] = ''
-        setSel(nextSel); setOther(nextOther); updatePersist(nextSel, nextOther)
-      }
-      function typeOther(q, value) {
-        var nextOther = Object.assign({}, other); nextOther[q.id] = value
-        var nextSel = Object.assign({}, sel); nextSel[q.id] = ''
-        setOther(nextOther); setSel(nextSel); updatePersist(nextSel, nextOther)
+        setErr(T('已停止本次生成，可以点“再试一次”接着来。', 'Stopped. You can try again when ready.'))
+        setPhase('error')
       }
       function cancelPending() {
         if (ctrlRef.current) ctrlRef.current.abort()
-        if (noteRef.current.pending) props.patch(noteRef.current.id, { pending: null })
+        var p = noteRef.current.pending
+        if (p && p.flow === mode && (!isRevise || p.baseVersionId === baseVersionId)) props.patch(noteRef.current.id, { pending: null })
         props.onClose()
       }
 
-      var answeredCount = Object.keys(answersMap(sel, other)).length
+      var headerTitle = phase === 'loading'
+        ? (isRevise ? T('先听我问问，哪里想改', 'First, let me ask what to change') : T('先听我把问题问清', 'Let me ask a few things first'))
+        : phase === 'generating'
+          ? (isRevise ? T('正在按你的意见修改', 'Revising with your feedback') : T('正在写成完整提示词', 'Writing your complete prompt'))
+          : phase === 'qa'
+            ? (isRevise ? T('再问一句，把修改方向问准', 'One more question to aim the revision') : T('再问一句，把想法问清楚', 'One more question to sharpen the idea'))
+            : T('这一问卡住了', 'We hit a snag')
+      var eyebrow = isRevise ? T('灵感妙记墙 · 换个说法', 'Inspiration wall · Revise') : T('灵感妙记墙 · 聊清楚再写', 'Inspiration wall · Let’s talk it through')
 
       return h('div', { className: 'iw-backdrop', onMouseDown: function (e) { if (e.target === e.currentTarget) props.onClose() } },
-        h('div', { className: 'iw-modal iw-qa', role: 'dialog', 'aria-modal': 'true', 'aria-label': T('补充一点，让提示词更准确', 'A little more detail') },
+        h('div', { className: 'iw-modal iw-qa', role: 'dialog', 'aria-modal': 'true', 'aria-label': eyebrow },
           h('div', { className: 'iw-modal-top' },
             h('div', null,
-              h('div', { className: 'iw-eyebrow' }, h(Icon, { name: 'sparkle', size: 13 }), ' ', T('灵感妙记墙 · 提示词优化', 'Inspiration wall · Prompt optimizer')),
-              h('h2', { className: 'iw-modal-title' }, phase === 'loading' ? T('先听我先问一句', 'One round of questions first')
-                : (phase === 'generating' ? T('正在写成完整提示词', 'Writing your complete prompt') : T('再补充三两句，就能写得更准', 'A few details, a sharper prompt')))),
+              h('div', { className: 'iw-eyebrow' }, h(Icon, { name: 'sparkle', size: 13 }), ' ', eyebrow),
+              h('h2', { className: 'iw-modal-title' }, headerTitle)),
             h('button', { type: 'button', className: 'iw-iconbtn', 'aria-label': T('关闭', 'Close'), title: T('关闭', 'Close'), onClick: props.onClose }, h(Icon, { name: 'x', size: 18 }))),
           (phase === 'loading' || phase === 'generating') ? h('div', { className: 'iw-qa-busy', 'aria-live': 'polite' },
             h('span', { className: 'iw-spark-big' }, h(Icon, { name: 'sparkle', size: 26 })),
-            h('p', null, busyMsg || T('AI 正在看这条灵感，判断还缺哪一两个关键信息…', 'Reading your note and checking which one or two details are missing…')),
+            h('p', null, busyMsg || (isRevise ? T('AI 正在想该先从哪里问起…', 'AI is thinking where to begin…') : T('AI 正在想第一个问题…', 'AI is thinking of the first question…'))),
             h('p', { className: 'iw-qa-busy-sub' }, T('你的原文已经保存好了，请稍等片刻。', 'Your note is already saved — hang tight for a moment.')),
-            phase === 'generating' ? h('button', { type: 'button', className: 'iw-btn iw-btn-ghost iw-btn-small', onClick: function () { if (ctrlRef.current) ctrlRef.current.abort(); setPhase('qa'); setErr(T('已停止本次生成，问题还在。', 'Stopped. Your questions are still here.')) } }, T('停止生成', 'Stop')) : null) : null,
+            phase === 'generating' ? h('button', { type: 'button', className: 'iw-btn iw-btn-ghost iw-btn-small', onClick: stopBusy }, T('停止生成', 'Stop')) : null) : null,
           phase === 'error' ? h('div', { className: 'iw-qa-error', role: 'alert' },
             h(Icon, { name: 'alert', size: 18 }),
             h('p', null, err),
             h('div', { className: 'iw-qa-error-actions' },
               h('button', { type: 'button', className: 'iw-btn iw-btn-ghost', onClick: props.onClose }, T('先关掉', 'Close')),
-              h('button', { type: 'button', className: 'iw-btn iw-btn-ink', onClick: assess }, h(Icon, { name: 'refresh', size: 14 }), T('再试一次', 'Try again')))) : null,
-          phase === 'qa' ? h('div', { className: 'iw-qa-body' },
-            h('p', { className: 'iw-qa-lead' }, T('AI 想先确认 ', 'AI would like to confirm '), h('strong', null, T(String(questions.length) + ' 个小问题', String(questions.length) + ' quick ' + (questions.length === 1 ? 'question' : 'questions'))),
-              T('。回答后会生成更贴合你本意的提示词；留空也没关系，我会按合理假设来写，并标上【待确认】。', '. Your answers shape the prompt. Leave anything blank and reasonable assumptions will be marked for you to confirm.')),
+              h('button', { type: 'button', className: 'iw-btn iw-btn-ink', onClick: function () { if (retryRef.current) retryRef.current() } }, h(Icon, { name: 'refresh', size: 14 }), T('再试一次', 'Try again')))) : null,
+          phase === 'qa' && question ? h('div', { className: 'iw-qa-body' },
+            h('p', { className: 'iw-qa-lead' }, isRevise
+              ? T('已经聊了 ' + history.length + ' 轮。AI 想再确认一个关键问题，然后照着你的意见改。每次只问一个，最多 ' + maxRounds + ' 问；也可以直接让它改。', 'We have talked for ' + history.length + ' round(s). One key question at a time, up to ' + maxRounds + '; you can also skip ahead.')
+              : T('AI 想一步一步问清楚你的想法：每次只问一个，最多 ' + maxRounds + ' 问。答得越具体，最后的提示词越贴近你真正想要的。也可以随时跳过，直接生成。', 'One question at a time, up to ' + maxRounds + '. Your answers shape the prompt. You can skip ahead at any time.')),
             err ? h('div', { className: 'iw-inline-error', role: 'alert' }, h(Icon, { name: 'alert', size: 14 }), h('span', null, err)) : null,
-            h('div', { className: 'iw-qa-list' }, questions.map(function (q, i) {
-              var options = Array.isArray(q.options) ? q.options : []
-              return h('div', { className: 'iw-q', key: q.id }, 
+            h('div', { className: 'iw-qa-list' },
+              h('div', { className: 'iw-q' },
                 h('div', { className: 'iw-q-title' },
-                  h('span', { className: 'iw-q-num' }, ('0' + (i + 1)).slice(-2)),
-                  h('span', null, q.question)),
-                options.length ? h('div', { className: 'iw-q-opts', role: 'group', 'aria-label': q.question }, options.map(function (opt) {
-                  var on = sel[q.id] === opt
+                  h('span', { className: 'iw-q-num' }, ('0' + round).slice(-2)),
+                  h('span', null, question.question)),
+                (question.options && question.options.length) ? h('div', { className: 'iw-q-opts', role: 'group', 'aria-label': question.question }, question.options.map(function (opt) {
+                  var on = answer === opt
                   return h('button', {
                     key: opt, type: 'button', className: 'iw-q-opt' + (on ? ' is-on' : ''), 'aria-pressed': !!on,
-                    onClick: function () { choose(q, opt) },
+                    onClick: function () { setAnswer(opt); setErr('') },
                   }, h('span', { className: 'iw-q-radio' }), h('span', null, opt))
                 })) : null,
                 h('input', {
-                  type: 'text', className: 'iw-q-other', value: other[q.id] || '', maxLength: 400,
-                  placeholder: options.length ? T('或者，用我自己的话回答…', 'Or answer in your own words…') : T('写下你的回答（选填）…', 'Your answer (optional)…'),
-                  'aria-label': q.question + ' — ' + T('自定义回答', 'custom answer'),
-                  onChange: function (e) { typeOther(q, e.target.value) },
-                  onKeyDown: function (e) { if (e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); generate(false) } },
-                }))
-            })),
+                  type: 'text', className: 'iw-q-other', value: answer, maxLength: 2000,
+                  placeholder: (question.options && question.options.length) ? T('或者，用我自己的话回答…', 'Or answer in your own words…') : T('写下你的回答…', 'Write your answer…'),
+                  'aria-label': question.question + ' — ' + T('你的回答', 'your answer'),
+                  onChange: function (e) { setAnswer(e.target.value); setErr('') },
+                  onKeyDown: function (e) { if (e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); submitAnswer() } },
+                }))),
             h('div', { className: 'iw-qa-model' },
               h(ModelPicker, { models: props.models, pref: props.modelPref, onChange: props.onChangeModel, disabled: false }),
               h('span', { className: 'iw-model-tip' }, T('会记住你的选择，下次直接用', 'We will remember this choice next time'))),
             h('div', { className: 'iw-qa-actions' },
-              h('button', { type: 'button', className: 'iw-linkbtn', onClick: cancelPending }, T('取消本次优化', 'Cancel this request')),
+              h('button', { type: 'button', className: 'iw-linkbtn', onClick: cancelPending }, isRevise ? T('先不改了', 'Not now') : T('取消本次优化', 'Cancel this request')),
               h('div', { className: 'iw-grow' }),
-              h('button', { type: 'button', className: 'iw-btn iw-btn-ghost', onClick: function () { generate(true) } }, T('都不回答，直接生成', 'Skip questions and generate')),
-              h('button', { type: 'button', className: 'iw-btn iw-btn-ink', onClick: function () { generate(false) } },
-                h(Icon, { name: 'sparkle', size: 14 }), T('生成提示词', 'Generate prompt') + (answeredCount ? '（' + answeredCount + '/' + questions.length + '）' : ''))))
+              h('button', { type: 'button', className: 'iw-btn iw-btn-ghost', onClick: skipAll }, isRevise ? T('跳过，直接改', 'Skip and revise') : T('跳过追问，直接生成', 'Skip and generate')),
+              h('button', { type: 'button', className: 'iw-btn iw-btn-ink', onClick: submitAnswer },
+                h(Icon, { name: 'sparkle', size: 14 }), T('回答，继续', 'Answer & continue') + ' · ' + round + '/' + maxRounds)))
           : null))
     }
-
-    // ---------------------------------------------------------------------
-    // Archive and import
-    // ---------------------------------------------------------------------
 
     function ArchiveDrawer(props) {
       useCloseOnEscape(props.onClose)
@@ -1416,22 +1405,35 @@ window.__ModuleLoader__.load({
             note.prompt = { versions: vs, currentVersionId: cur }
           }
         }
-        if (raw.pending && Array.isArray(raw.pending.questions)) {
-          var qs = []
-          raw.pending.questions.forEach(function (q, qi) {
-            if (!q || typeof q !== 'object' || typeof q.question !== 'string' || !q.question.trim()) return
-            qs.push({
-              id: typeof q.id === 'string' && q.id ? q.id : 'q' + qi,
-              question: q.question.trim().slice(0, 500),
-              options: Array.isArray(q.options) ? q.options.filter(function (x) { return typeof x === 'string' && x.trim() }).map(function (x) { return x.trim().slice(0, 200) }).slice(0, 8) : [],
-            })
-          })
-          if (qs.length) {
-            var answers = {}
-            if (raw.pending.answers && typeof raw.pending.answers === 'object') {
-              qs.forEach(function (q) { if (typeof raw.pending.answers[q.id] === 'string') answers[q.id] = raw.pending.answers[q.id].toString().slice(0, 1000) })
+        if (raw.pending && typeof raw.pending === 'object') {
+          var p = raw.pending
+          var flow = p.flow === 'revise' ? 'revise' : (p.flow === 'grill' ? 'grill' : '')
+          var q = p.question
+          if (flow && q && typeof q === 'object' && typeof q.question === 'string' && q.question.trim()) {
+            var pMax = flow === 'revise' ? REVISE_MAX_ROUNDS : GRILL_MAX_ROUNDS
+            var pHist = Array.isArray(p.history) ? p.history.filter(function (c) {
+              return c && typeof c.question === 'string' && typeof c.answer === 'string'
+            }).map(function (c) {
+              return { question: c.question.slice(0, 500), answer: c.answer.slice(0, 1000) }
+            }).slice(0, pMax - 1) : []
+            var pRound = pHist.length + 1
+            note.pending = {
+              flow: flow,
+              question: {
+                id: typeof q.id === 'string' && q.id ? q.id.slice(0, 40) : 'q' + pRound,
+                question: q.question.trim().slice(0, 500),
+                options: Array.isArray(q.options) ? q.options.filter(function (x) { return typeof x === 'string' && x.trim() }).map(function (x) { return x.trim().slice(0, 200) }).slice(0, 6) : [],
+              },
+              history: pHist,
+              round: pRound,
+              maxRounds: pMax,
+              baseVersionId: flow === 'revise' && typeof p.baseVersionId === 'string' ? p.baseVersionId : null,
+              askedAt: validDateOr(p.askedAt, now),
+              model: normalizeImportedModel(p.model),
             }
-            note.pending = { questions: qs, answers: answers, askedAt: validDateOr(raw.pending.askedAt, now), model: normalizeImportedModel(raw.pending.model) }
+            if (flow === 'revise' && (!note.pending.baseVersionId || !note.prompt || !note.prompt.versions.some(function (v) { return v.id === note.pending.baseVersionId }))) {
+              note.pending = null
+            }
           }
         }
         if (Array.isArray(raw.clarifications)) {
@@ -1528,6 +1530,196 @@ window.__ModuleLoader__.load({
       throw lastError || new Error(T('刚才那面墙正忙，再按一次 Ctrl + Enter 试试。', 'The wall is busy. Press Ctrl + Enter again.'))
     }
 
+    function bytesToBase64(bytes) {
+      var chunk = 0x8000
+      var binary = ''
+      for (var i = 0; i < bytes.length; i += chunk) {
+        binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk))
+      }
+      return btoa(binary)
+    }
+
+    function encodeSpeechWave(audioBuffer) {
+      var frames = audioBuffer.length
+      var channels = audioBuffer.numberOfChannels
+      var bytes = new ArrayBuffer(44 + frames * 2)
+      var view = new DataView(bytes)
+      function textAt(offset, text) { for (var i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i)) }
+      textAt(0, 'RIFF'); view.setUint32(4, 36 + frames * 2, true); textAt(8, 'WAVE'); textAt(12, 'fmt ')
+      view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true)
+      view.setUint32(24, audioBuffer.sampleRate, true); view.setUint32(28, audioBuffer.sampleRate * 2, true)
+      view.setUint16(32, 2, true); view.setUint16(34, 16, true); textAt(36, 'data'); view.setUint32(40, frames * 2, true)
+      var left = audioBuffer.getChannelData(0)
+      var right = channels > 1 ? audioBuffer.getChannelData(1) : null
+      for (var j = 0; j < frames; j++) {
+        var sample = right ? (left[j] + right[j]) / 2 : left[j]
+        sample = Math.max(-1, Math.min(1, sample))
+        view.setInt16(44 + j * 2, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true)
+      }
+      return new Uint8Array(bytes)
+    }
+
+    function speechResultMessage(error) {
+      var detail = error && error.details && error.details.code ? error.details.code : ''
+      if (detail === 'sign-in-required') return T('DSH 的语音转写需要先登录对应账号。', 'Sign in to the account behind DSH voice input first.')
+      if (detail === 'service-unavailable') return T('语音转写服务暂时不可用，等一下再试。', 'The voice transcription service is unavailable right now.')
+      if (detail === 'quota-exceeded') return T('语音转写额度用完了，可以到 DSH 的语音设置里换一个服务。', 'The voice transcription quota is used up. Pick another service in DSH voice settings.')
+      if (error && error.code === 'speech/invalid-audio') return T('这段录音没有通过语音服务的格式检查，请再录一次。', 'The recording was not accepted by the speech service. Please try again.')
+      return (error && (error.message || error.code)) || T('语音转写没有成功，请再试一次。', 'Voice transcription did not succeed. Please try again.')
+    }
+
+    // Microphone button backed by DSH's own speech Remote. Audio is captured as
+    // 16 kHz mono PCM16 WAV, transcribed by the configured DSH voice service,
+    // and handed back as plain text for the caller's draft.
+    function VoiceMic(props) {
+      var phaseState = useState('idle'), phase = phaseState[0], setPhase = phaseState[1]
+      var secState = useState(0), sec = secState[0], setSec = secState[1]
+      var sessionRef = useRef(null)
+      var aliveRef = useRef(true)
+
+      function releaseStream(session) {
+        if (session && session.timer) { clearInterval(session.timer); session.timer = null }
+        if (session && session.stream) { try { session.stream.getTracks().forEach(function (track) { track.stop() }) } catch (e) { /* ignore */ } }
+        if (session && session.rec) { try { session.rec.ondataavailable = null; session.rec.onstop = null; session.rec.onerror = null } catch (e) { /* ignore */ } }
+      }
+      useEffect(function () {
+        aliveRef.current = true
+        return function () {
+          aliveRef.current = false
+          var session = sessionRef.current
+          sessionRef.current = null
+          if (!session) return
+          if (session.ctrl) { try { session.ctrl.abort() } catch (e) { /* ignore */ } }
+          if (session.rec) { try { if (session.rec.state !== 'inactive') { session.rec.onstop = null; session.rec.stop() } } catch (e) { /* ignore */ } }
+          releaseStream(session)
+        }
+      }, [])
+
+      function failureMessage(error) {
+        var name = error && error.name ? error.name : ''
+        if (name === 'NotAllowedError' || name === 'SecurityError') return T('DSH 还没有拿到麦克风权限。请允许使用麦克风后再试一次。', 'DSH needs microphone permission. Allow it, then try again.')
+        if (name === 'NotFoundError' || name === 'OverconstrainedError') return T('没有找到可用的麦克风。', 'No microphone was found.')
+        if (name === 'NotReadableError') return T('麦克风正被别的程序占用，先关掉它再试。', 'The microphone is busy in another app.')
+        return (error && error.message) || T('语音转写没有成功，请再试一次。', 'Voice input did not work. Please try again.')
+      }
+
+      function stop() {
+        var session = sessionRef.current
+        if (!session || !session.rec || session.stopping) return
+        session.stopping = true
+        if (session.timer) { clearInterval(session.timer); session.timer = null }
+        try { if (session.rec.state !== 'inactive') session.rec.stop(); else finish(session) } catch (e) { finish(session) }
+      }
+
+      async function finish(session) {
+        if (!aliveRef.current || sessionRef.current !== session) return
+        releaseStream(session)
+        setPhase('transcribing')
+        try {
+          var blob = new Blob(session.chunks, { type: session.mime || 'audio/webm' })
+          if (!blob.size) throw new Error(T('没录到声音。再按一下麦克风，靠近一点说话试试。', 'No audio was captured. Try again, a little closer to the microphone.'))
+          var raw = await blob.arrayBuffer()
+          var AudioConstructor = window.AudioContext || window.webkitAudioContext
+          if (!AudioConstructor) throw new Error(T('这个环境无法处理录音。', 'This environment cannot process recordings.'))
+          var decoder = new AudioConstructor()
+          var decoded
+          try { decoded = await decoder.decodeAudioData(raw.slice(0)) } finally { try { decoder.close() } catch (e) { /* ignore */ } }
+          var seconds = Math.min(decoded.duration, 60)
+          if (!(seconds > 0.05)) throw new Error(T('录音太短了，再说一句试试。', 'That recording was too short — try one more sentence.'))
+          var OfflineConstructor = window.OfflineAudioContext || window.webkitOfflineAudioContext
+          if (!OfflineConstructor) throw new Error(T('这个环境无法转换录音格式。', 'This environment cannot resample the recording.'))
+          var targetRate = 16000
+          var frames = Math.max(1, Math.floor(seconds * targetRate))
+          var resampler = new OfflineConstructor(1, frames, targetRate)
+          var source = resampler.createBufferSource()
+          source.buffer = decoded
+          source.connect(resampler.destination)
+          source.start(0)
+          var rendered = await resampler.startRendering()
+          var base64 = bytesToBase64(encodeSpeechWave(rendered))
+          session.ctrl = new AbortController()
+          var result = await session.speech.transcribe({ audioBase64: base64 }, session.ctrl.signal)
+          if (!aliveRef.current || sessionRef.current !== session) return
+          if (!result || !result.ok) throw new Error(speechResultMessage(result && result.error))
+          var spoken = result.value && typeof result.value.text === 'string' ? result.value.text.trim() : ''
+          if (!spoken) throw new Error(T('没有听清内容，再说一次试试。', 'Nothing was recognized — please try again.'))
+          sessionRef.current = null
+          setPhase('idle'); setSec(0)
+          if (props.onText) props.onText(spoken)
+        } catch (error) {
+          if (!aliveRef.current || sessionRef.current !== session) return
+          sessionRef.current = null
+          setPhase('idle'); setSec(0)
+          if (!(error && (error.name === 'AbortError' || error.code === 'aborted'))) {
+            if (props.onError) props.onError(failureMessage(error))
+          }
+        }
+      }
+
+      async function start() {
+        if (phase !== 'idle' || props.disabled) return
+        var speech = activeSpeech
+        if (!speech || typeof speech.transcribe !== 'function') {
+          if (props.onError) props.onError(T('当前 DSH 里没有启用语音转文字。请先在 DSH 中打开语音输入，再来用麦克风。', 'Voice-to-text is not available in DSH right now. Enable voice input in DSH first.'))
+          return
+        }
+        if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function' || typeof window.MediaRecorder === 'undefined') {
+          if (props.onError) props.onError(T('这个环境无法使用麦克风录音。', 'Recording is not available in this environment.'))
+          return
+        }
+        if (props.onError) props.onError('')
+        setPhase('starting'); setSec(0)
+        try {
+          var stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true }, video: false })
+          if (!aliveRef.current) { try { stream.getTracks().forEach(function (track) { track.stop() }) } catch (e) { /* ignore */ } return }
+          var mime = ''
+          if (window.MediaRecorder.isTypeSupported) {
+            var kinds = ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus', 'audio/mp4']
+            for (var k = 0; k < kinds.length; k++) if (window.MediaRecorder.isTypeSupported(kinds[k])) { mime = kinds[k]; break }
+          }
+          var recorder = mime ? new window.MediaRecorder(stream, { mimeType: mime }) : new window.MediaRecorder(stream)
+          var session = { speech: speech, stream: stream, rec: recorder, chunks: [], timer: null, ctrl: null, mime: recorder.mimeType || mime || 'audio/webm', stopping: false }
+          sessionRef.current = session
+          recorder.ondataavailable = function (event) { if (event.data && event.data.size > 0) session.chunks.push(event.data) }
+          recorder.onerror = function (event) {
+            if (sessionRef.current !== session) return
+            sessionRef.current = null
+            releaseStream(session)
+            setPhase('idle'); setSec(0)
+            if (props.onError) props.onError(failureMessage((event && event.error) || new Error('MediaRecorder failed')))
+          }
+          recorder.onstop = function () { finish(session) }
+          recorder.start(250)
+          setPhase('recording'); setSec(0)
+          var startedAt = Date.now()
+          session.timer = setInterval(function () {
+            if (!aliveRef.current || sessionRef.current !== session) return
+            var elapsed = Date.now() - startedAt
+            setSec(Math.floor(elapsed / 1000))
+            if (elapsed >= 60000) stop()
+          }, 500)
+        } catch (error) {
+          if (aliveRef.current) { setPhase('idle'); if (props.onError) props.onError(failureMessage(error)) }
+        }
+      }
+
+      var recording = phase === 'recording'
+      var waiting = phase === 'starting' || phase === 'transcribing'
+      var label
+      if (recording) label = T('停止 · ', 'Stop · ') + Math.floor(sec / 60) + ':' + pad2(sec % 60)
+      else if (phase === 'starting') label = T('打开麦克风…', 'Opening mic…')
+      else if (phase === 'transcribing') label = T('正在转写…', 'Transcribing…')
+      else label = T('语音输入', 'Voice')
+      return h('button', {
+        type: 'button', className: 'iw-mic' + (recording ? ' is-rec' : ''),
+        disabled: !!props.disabled || waiting, 'aria-label': recording ? T('停止录音并转成文字', 'Stop recording and transcribe') : T('语音输入转成文字', 'Dictate with your voice'),
+        title: recording ? T('再按一下停止，然后自动转成文字', 'Press again to stop; it will become text') : T('说话转成文字，填进输入框（由 DSH 语音转写提供）', 'Speak and let DSH voice input fill the text in'),
+        onClick: function () { if (phase === 'idle') start(); else if (phase === 'recording') stop() },
+      },
+        recording ? h('span', { className: 'iw-mic-dot', 'aria-hidden': 'true' }) : waiting ? h('span', { className: 'iw-spin iw-spin-sm' }) : h(Icon, { name: 'mic', size: 15 }),
+        h('span', null, label))
+    }
+
     function QuickOverlay(props) {
       var draftState = useState(function () { return normText(readLS('iw.quickDraft', '')) }), draft = draftState[0], setDraft = draftState[1]
       var busyState = useState(false), busy = busyState[0], setBusy = busyState[1]
@@ -1586,6 +1778,16 @@ window.__ModuleLoader__.load({
                 if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); submit() }
               },
             }),
+            h('div', { className: 'iw-quick-voiceline' },
+              h(VoiceMic, {
+                ctx: props.ctx, disabled: busy || saved,
+                onText: function (text) {
+                  setDraft(function (old) { var joiner = old && !/\s$/.test(old) ? ' ' : ''; return normText(String(old || '') + joiner + text).slice(0, MAX_TEXT) })
+                  setErr('')
+                },
+                onError: function (msg) { setErr(msg || '') },
+              }),
+              h('span', { className: 'iw-quick-voicehint' }, T('点一下说话，再点一下停止。转好的文字会填进上面的框里，你可以改完再收进墙里。', 'Tap to speak, tap again to stop. The text lands in the box above — edit it, then save.'))),
             err ? h('div', { className: 'iw-inline-error', role: 'alert' }, h(Icon, { name: 'alert', size: 14 }), h('span', null, err)) : null,
             h('div', { className: 'iw-quick-foot' },
               h('span', { className: 'iw-quick-hint' }, h('kbd', null, 'Ctrl'), ' + ', h('kbd', null, 'Enter'), ' ', T('收进墙里 · Esc 合上，草稿自动留着', 'to save · Esc closes and keeps the draft')),
@@ -1595,7 +1797,7 @@ window.__ModuleLoader__.load({
             h('p', { className: 'iw-quick-footnote' }, h('kbd', null, '右 Alt'), ' ', T('在 DSH 的任意页面呼出；再按一下合上。', 'opens this anywhere in DSH; press again to close.')))))
     }
 
-    function QuickHost() {
+    function QuickHost(props) {
       var openState = useState(false), open = openState[0], setOpen = openState[1]
       useEffect(function () {
         function isAlt(e) { return e.code === 'AltRight' || e.key === 'AltGraph' }
@@ -1615,7 +1817,7 @@ window.__ModuleLoader__.load({
         window.addEventListener('keyup', up, true)
         return function () { window.removeEventListener('keydown', down, true); window.removeEventListener('keyup', up, true) }
       }, [])
-      return open ? h(QuickOverlay, { onClose: function () { setOpen(false) } }) : null
+      return open ? h(QuickOverlay, { ctx: props && props.ctx, onClose: function () { setOpen(false) } }) : null
     }
 
     // ---------------------------------------------------------------------
@@ -1694,6 +1896,7 @@ window.__ModuleLoader__.load({
       var stSort = useState('new'), sort = stSort[0], setSort = stSort[1]
       var stTag = useState(''), activeTag = stTag[0], setActiveTag = stTag[1]
       var stQa = useState(null), qaId = stQa[0], setQaId = stQa[1]
+      var stRevise = useState(null), revise = stRevise[0], setRevise = stRevise[1]
       var stStudio = useState(null), studioId = stStudio[0], setStudioId = stStudio[1]
       var stArchive = useState(false), archiveOpen = stArchive[0], setArchiveOpen = stArchive[1]
       var stImport = useState(false), importOpen = stImport[0], setImportOpen = stImport[1]
@@ -1764,15 +1967,17 @@ window.__ModuleLoader__.load({
           return Object.assign({}, w, { notes: w.notes.map(function (n) { return n.id === id ? Object.assign({}, n, partial) : n }) })
         })
       }
-      function closeModals() { setQaId(null); setStudioId(null); setArchiveOpen(false); setImportOpen(false) }
+      function closeModals() { setQaId(null); setRevise(null); setStudioId(null); setArchiveOpen(false); setImportOpen(false) }
       function openQA(id) { closeModals(); setQaId(id) }
       function openStudio(id) { closeModals(); setStudioId(id) }
+      function openRevise(noteId, versionId) { closeModals(); setRevise({ noteId: noteId, versionId: versionId }) }
       function onRuleGenerated(id) { closeModals(); setStudioId(id) }
 
       function archiveNote(id) {
         var at = nowIso()
         patchNote(id, { archived: true, archivedAt: at })
         if (qaId === id) setQaId(null)
+        if (revise && revise.noteId === id) setRevise(null)
         if (studioId === id) setStudioId(null)
         showToast(T('已移到回收站，随时可以取回。', 'Moved to the archive — you can bring it back anytime.'), 'ok', {
           label: T('撤销', 'Undo'),
@@ -1797,6 +2002,7 @@ window.__ModuleLoader__.load({
         var removed = w0.notes[idx]
         store.updateWall(function (w) { return Object.assign({}, w, { notes: w.notes.filter(function (n) { return n.id !== id }) }) }, { immediate: true })
         if (qaId === id) setQaId(null)
+        if (revise && revise.noteId === id) setRevise(null)
         if (studioId === id) setStudioId(null)
         showToast(removed.archived ? T('已彻底删除这条灵感。', 'Deleted that note permanently.') : T('已从墙上取下这条灵感。', 'Removed that note from the wall.'), 'ok', {
           label: T('撤销', 'Undo'),
@@ -1908,6 +2114,14 @@ window.__ModuleLoader__.load({
         newTimer.current = setTimeout(function () { if (aliveRef.current) setNewId('') }, 4200)
         showToast(T('贴到墙上了。双击纸条上的文字，随时能改。', 'On the wall. Double-click the text to edit it anytime.'), 'ok')
       }
+      function appendComposerSpeech(text) {
+        setComposer(function (old) {
+          var base = String(old || '')
+          var joiner = base && !/\s$/.test(base) ? ' ' : ''
+          return normText(base + joiner + text).slice(0, MAX_TEXT)
+        })
+        if (compRef.current) { try { compRef.current.focus() } catch (e) { /* ignore */ } }
+      }
       function importNotes(parsed, mode) {
         setImportOpen(false)
         if (!parsed || !parsed.notes.length) { showToast(T('文件里没有可以导入的灵感。', 'No importable notes were found.'), 'warn'); return }
@@ -1993,6 +2207,13 @@ window.__ModuleLoader__.load({
       var nextColor = COLORS[active.length % COLORS.length]
       var qaNote = qaId ? wall.notes.filter(function (n) { return n.id === qaId })[0] : null
       var studioNote = studioId ? wall.notes.filter(function (n) { return n.id === studioId })[0] : null
+      var reviseNote = revise ? wall.notes.filter(function (n) { return n.id === revise.noteId })[0] : null
+      var reviseVersion = null
+      if (reviseNote && reviseNote.prompt && Array.isArray(reviseNote.prompt.versions)) {
+        for (var rvi = 0; rvi < reviseNote.prompt.versions.length; rvi++) {
+          if (reviseNote.prompt.versions[rvi].id === revise.versionId) { reviseVersion = reviseNote.prompt.versions[rvi]; break }
+        }
+      }
       var toastIcon = toast && (toast.tone === 'error' || toast.tone === 'warn') ? 'alert' : 'check'
       var showComposer = true
 
@@ -2019,6 +2240,7 @@ window.__ModuleLoader__.load({
           }),
           h('div', { className: 'iw-composer-foot' },
             h('span', { className: 'iw-composer-hint' }, h('kbd', null, 'Ctrl'), ' + ', h('kbd', null, 'Enter'), ' ', T('贴上墙', 'to stick it up'), ' · ', T('右 Alt 在任意页面速记', 'Right Alt opens quick capture anywhere')),
+            h(VoiceMic, { ctx: props.ctx, onText: appendComposerSpeech, onError: function (msg) { if (msg) showToast(msg, 'error') } }),
             h('span', { className: 'iw-char-count' }, composer.length + '/' + MAX_TEXT),
             h('button', { type: 'button', className: 'iw-btn iw-btn-ink iw-btn-stick', disabled: !composer.trim(), onClick: function () { addComposerNote(composer) } },
               h(Icon, { name: 'plus', size: 15 }), T('贴上墙', 'Stick it up'))))) : null
@@ -2104,7 +2326,8 @@ window.__ModuleLoader__.load({
           composerEl,
           wallContent),
         qaNote ? h(QADialog, { note: qaNote, models: store.models, modelPref: modelPref, onChangeModel: setModelPrefAndStore, patch: patchNote, toast: showToast, onClose: function () { setQaId(null) }, onDone: onRuleGenerated }) : null,
-        studioNote ? h(PromptStudio, { note: studioNote, models: store.models, modelPref: modelPref, onChangeModel: setModelPrefAndStore, patch: patchNote, toast: showToast, onCopy: copyPrompt, onUse: useInDSH, onClose: function () { setStudioId(null) } }) : null,
+        reviseNote && reviseVersion ? h(InterviewDialog, { mode: 'revise', note: reviseNote, currentVersion: reviseVersion, models: store.models, modelPref: modelPref, onChangeModel: setModelPrefAndStore, patch: patchNote, toast: showToast, onClose: function () { setRevise(null) }, onDone: onRuleGenerated }) : null,
+        studioNote ? h(PromptStudio, { note: studioNote, models: store.models, modelPref: modelPref, onChangeModel: setModelPrefAndStore, patch: patchNote, toast: showToast, onCopy: copyPrompt, onUse: useInDSH, onRevise: openRevise, onClose: function () { setStudioId(null) } }) : null,
         archiveOpen ? h(ArchiveDrawer, { wall: wall, onClose: function () { setArchiveOpen(false) }, restore: restoreNote, remove: removeNote }) : null,
         importOpen ? h(ImportDialog, { wall: wall, onClose: function () { setImportOpen(false) }, onImport: importNotes }) : null,
         toast ? h('div', { className: 'iw-toast iw-toast-' + (toast.tone || 'ok'), role: toast.tone === 'error' ? 'alert' : 'status', 'aria-live': 'polite', key: toast.id },
@@ -2355,6 +2578,14 @@ window.__ModuleLoader__.load({
 .iw-composer-foot { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 10px; padding-top: 8px; border-top: 1px dashed rgba(80, 58, 35, .22); }
 .iw-composer-hint { flex: 1 1 200px; font-size: 11px; line-height: 1.65; color: #7c6b57; }
 .iw-char-count { font-size: 11px; color: #8a7862; font-variant-numeric: tabular-nums; }
+.iw-mic { display: inline-flex; align-items: center; justify-content: center; gap: 5px; height: 30px; padding: 0 10px; border: 1px solid rgba(85, 60, 35, .25); border-radius: 9px; background: rgba(255, 255, 255, .42); color: #4a3a2b; font: inherit; font-size: 11.5px; font-weight: 600; line-height: 1.4; white-space: nowrap; cursor: pointer; }
+.iw-mic:hover:not(:disabled) { background: rgba(255, 255, 255, .7); }
+.iw-mic:focus-visible { outline: 2px solid var(--iw-focus); outline-offset: 2px; }
+.iw-mic:disabled { opacity: .55; cursor: not-allowed; }
+.iw-mic.is-rec { color: #7d2e1c; border-color: #c9775c; background: #f8dbce; }
+.iw-mic-dot { width: 8px; height: 8px; border-radius: 50%; background: #c43a2a; flex: 0 0 auto; box-shadow: 0 0 0 2px rgba(196, 58, 42, .18); }
+.iw-quick-voiceline { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 8px 0 0; }
+.iw-quick-voicehint { flex: 1 1 220px; font-size: 10.5px; line-height: 1.6; color: #7b6852; }
 .iw-app kbd {
   font-family: var(--iw-sans); font-size: 10.5px; line-height: 1; padding: 3px 5px;
   border: 1px solid var(--iw-line); border-bottom-width: 2px; border-radius: 5px;
@@ -2693,6 +2924,14 @@ window.__ModuleLoader__.load({
 `
 
     function apply(ctx) {
+      ctx.inject(['remote.speech'], function (scope) {
+        scope.effect(function () {
+          var speech = scope.remote.speech
+          activeSpeech = speech
+          return function () { if (activeSpeech === speech) activeSpeech = null }
+        }, 'inspiration-wall speech remote')
+      })
+
       if (typeof document !== 'undefined') {
         ctx.effect(function () {
           var style = document.createElement('style')
@@ -2721,12 +2960,12 @@ window.__ModuleLoader__.load({
           return ctx.slots.register({
             name: 'shell.overlay', id: 'inspiration-wall-quick', order: 70,
             label: function () { return T('灵感速记', 'Quick capture') },
-          }, QuickHost)
+          }, function QuickOverlayHost() { return h(QuickHost, { ctx: ctx }) })
         })
       }, 'inspiration-wall quick capture overlay')
     }
 
-    exports.inject = ['slots']
+    exports.inject = ['slots', 'remote']
     exports.apply = apply
 
     return module.exports

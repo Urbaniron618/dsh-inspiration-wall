@@ -27,6 +27,8 @@ const MAX_VERSIONS = 200;
 const MAX_TAGS = 24;
 const MAX_TAG_LEN = 32;
 const MAX_CLARIFICATIONS = 12;
+const GRILL_MAX_ROUNDS = 6;
+const REVISE_MAX_ROUNDS = 3;
 const COLOR_IDS = ['butter', 'peach', 'rose', 'mint', 'sky'];
 
 class ApiError extends Error {
@@ -139,17 +141,22 @@ function cleanQuestions(raw) {
 
 function cleanPending(raw, now) {
   if (!raw || typeof raw !== 'object') return null;
-  const questions = cleanQuestions(raw.questions);
-  if (!questions.length) return null;
-  const sourceAnswers = raw.answers && typeof raw.answers === 'object' && !Array.isArray(raw.answers) ? raw.answers : {};
-  const answers = {};
-  for (const question of questions) {
-    const answer = sourceAnswers[question.id];
-    answers[question.id] = typeof answer === 'string' ? answer.slice(0, 4000) : '';
-  }
+  const flow = raw.flow === 'revise' ? 'revise' : (raw.flow === 'grill' ? 'grill' : null);
+  if (!flow) return null;
+  const question = cleanQuestions(Array.isArray(raw.question) ? raw.question.slice(0, 1) : [raw.question])[0];
+  if (!question) return null;
+  const history = cleanClarifications(raw.history);
+  const maxRounds = flow === 'revise' ? REVISE_MAX_ROUNDS : GRILL_MAX_ROUNDS;
+  const round = Number.isInteger(raw.round) ? Math.max(1, Math.min(maxRounds, raw.round)) : Math.min(maxRounds, history.length + 1);
+  const baseVersionId = flow === 'revise' ? validId(raw.baseVersionId) : null;
+  if (flow === 'revise' && !baseVersionId) return null;
   return {
-    questions,
-    answers,
+    flow,
+    question,
+    history,
+    round,
+    maxRounds,
+    baseVersionId,
     askedAt: validDate(raw.askedAt, now),
     model: cleanModel(raw.model),
   };
@@ -465,19 +472,33 @@ function cleanModelPayload(raw) {
 // Prompt construction
 // ---------------------------------------------------------------------------
 
-const ASSESS_SYSTEM = [
-  '你是「灵感妙记墙」的提示词访谈助手。用户刚记下一闪而过的念头，想把它变成一份可以直接交给 AI 执行的完整提示词。',
-  '',
-  '你的任务：判断现有信息是否已经足够写出具体、可执行的提示词。足够就不要再问；不够时，只提出 1～3 个最关键的问题，帮助用户补齐「真正想要什么」。只问会明显改变最终结果的问题，不问执行时可以灵活决定的琐碎细节。',
+const GRILL_SYSTEM = [
+  '你是「灵感妙记墙」的提示词访谈助手。用户的灵感还很零散，需要你像一位会追问的产品搭档一样，一次只问一个最关键的问题，把想法慢慢问清楚，最后再交给撰稿人写提示词。',
   '',
   '规则：',
-  '- 如果灵感原文加上「用户已补充」信息已经足够具体（能看出要做的事、想要的产出或结果），返回 {"questions":[]}。',
-  '- 如果还缺少关键信息，返回 1～3 个问题。每个问题要短、具体、一次只问一件事。',
-  '- 如果有把握，给每个问题 2～4 个从灵感中推测的可能方向作为选项，每个选项不超过 22 个字；用户也可以自己写答案。没有把握时给空数组，不要硬凑选项。',
-  '- 用中文提问；除非灵感通篇使用另一种语言，则改用那种语言。',
-  '- 用户明确表示想跳过补充问题时，除非灵感短到完全无法判断想做什么，否则直接返回 {"questions":[]}；即使提问也最多只问 1 个。',
-  '- 只输出一个 JSON 对象，不要输出解释、标题、Markdown 代码块或任何额外文字。',
-  '输出格式：{"questions":[{"question":"……","options":["……","……"]}]}',
+  '1. 每轮只问一个问题，等用户回答后再决定下一个问什么。不要一次列出多个问题，也不要自己替用户回答。',
+  '2. 问题要短、具体、口语化，顺着用户上一轮的回答往下追问；围绕使用场景、目标用户、最终产出形式、必须满足的约束、什么算好结果等会明显改变最终提示词的信息。',
+  '3. 不要重复已经问过的问题，也不要把同样的问题换个说法再问。只问对最后结果真正重要的事，不要问执行时可灵活决定的琐碎细节。',
+  '4. 若当前信息已经足够写出具体、可执行的提示词，就不要凑问题：返回 {"done":true}。',
+  '5. 若还需要问，返回 {"done":false,"question":"……","options":["……","……"]}。有把握时给 2～4 个简短、可直接选择的可能方向（每个不超过 22 字）；没把握就返回空数组。用户也可以自由回答。',
+  '6. 达到允许的最多问题数时，必须返回 {"done":true}。',
+  '7. 用和灵感相同的语言提问（灵感通篇是别的语言就用那个语言）。',
+  '8. 只输出一个 JSON 对象，不要输出解释、标题、Markdown 代码块或任何额外文字。',
+  '输出格式：{"done":false,"question":"……","options":["……","……"]} 或 {"done":true}',
+].join('\n');
+
+const REVISE_ASK_SYSTEM = [
+  '你是「灵感妙记墙」的提示词修订访谈助手。用户已经有一版提示词，但并不完全满意；在修改之前，你要先弄清他究竟对哪里不满意、想把哪些地方改成什么样。',
+  '',
+  '规则：',
+  '1. 每次只问一个问题。不要一次列出多个问题，也不要自己动手修改提示词。',
+  '2. 问得具体、好回答：可以是哪一部分不符合预期、哪些内容想保留、希望改成什么效果、有没有新的要求或边界。不要只问空泛的“你想怎么改”。',
+  '3. 顺着用户上一轮的回答追问；不要重复已问过或已明确回答过的事。',
+  '4. 如果已有信息还不足以让修改方向明确，返回 {"done":false,"question":"……","options":["……"]}；有把握时给 2～4 个简短选项，否则给空数组。',
+  '5. 如果修改方向已经足够明确，返回 {"done":true}。达到允许的最多问题数时也必须返回 {"done":true}。',
+  '6. 用和用户输入相同的语言提问。',
+  '7. 只输出一个 JSON 对象，不要输出解释、Markdown 代码块或任何额外文字。',
+  '输出格式：{"done":false,"question":"……","options":["……","……"]} 或 {"done":true}',
 ].join('\n');
 
 const PROMPT_SYSTEM = [
@@ -495,25 +516,62 @@ const PROMPT_SYSTEM = [
   '9. 提示词正文可以使用 Markdown 小标题、列表和编号来组织，确保层次清楚。',
 ].join('\n');
 
+const REVISE_SYSTEM = [
+  PROMPT_SYSTEM,
+  '',
+  '本次不是从零重写，而是对上一版提示词做一次有明确反馈的修订：',
+  '- 用户在访谈里说明了不满意的地方和想改的方向。必须优先、准确地落实这些修改。',
+  '- 用户没有要求改的部分尽量保留原意和结构，不要整篇推倒重来，也不要做无意义的同义词替换来凑新版。',
+  '- 如果用户要求删减，就删掉相应内容；如果用户的新要求和原文有冲突，要按用户的新要求调整并在提示词里自然体现。',
+  '- 最终只输出修订后的完整提示词正文，不要写“我改了什么”的说明，不要输出差异列表，不要用代码块包起来。',
+].join('\n');
+
 function clarificationsToText(list) {
   if (!list.length) return '（没有补充信息）';
   return list.map((item, index) => (index + 1) + '. 问：' + item.question + '\n   答：' + item.answer).join('\n');
 }
 
-function buildAssessUserText(text, clarifications, skipped) {
-  const parts = ['灵感原文：', '"""', text, '"""', '', '用户已补充的信息：', clarificationsToText(clarifications)];
-  if (skipped) parts.push('', '用户已明确选择跳过补充问题。');
+function buildGrillUserText(text, clarifications, round, maxRounds) {
+  const parts = ['灵感原文：', '"""', text, '"""', '', '已经问过并回答的内容：', clarificationsToText(clarifications)];
+  if (!clarifications.length) parts.push('（这是第一问，还没有任何补充回答。）');
+  parts.push('', '已完成的问答轮数：' + round, '最多还可以再问：' + Math.max(0, maxRounds - round) + ' 个问题。',
+    '请判断：现在的信息是否已经足够？若足够或已经问满，返回 {"done":true}；否则按格式返回下一个问题。');
   return parts.join('\n');
 }
 
-function buildPromptUserText(text, clarifications, skipped, previous) {
+function buildPromptUserText(text, clarifications, skipped) {
   const parts = ['灵感原文：', '"""', text, '"""', '', '用户补充的问答：', clarificationsToText(clarifications)];
   if (skipped) parts.push('', '说明：用户选择跳过了可能进一步补充的问题，以上是现有全部信息。');
-  if (previous) {
-    parts.push('', '用户对上一版不够满意，希望重写一版。上一版提示词如下：', '"""', previous, '"""',
-      '请保持同样的事实、意图与目标，但换一种更清楚的组织方式或表达，避免只是同义替换。');
-  }
   return parts.join('\n');
+}
+
+function buildReviseAskUserText(text, previous, clarifications, round, maxRounds) {
+  const parts = ['灵感原文：', '"""', text, '"""', '', '当前这一版提示词：', '"""', previous, '"""',
+    '', '用户已经表达的修改意见：', clarificationsToText(clarifications)];
+  if (!clarifications.length) parts.push('（用户还没有说明具体哪里不满意，这是第一问。）');
+  parts.push('', '已完成的问答轮数：' + round, '最多还可以再问：' + Math.max(0, maxRounds - round) + ' 个问题。',
+    '请判断：现在是否已经清楚用户对哪里不满意、想把哪里改成什么样？若是，或已经问满，返回 {"done":true}；否则按格式返回下一个问题。');
+  return parts.join('\n');
+}
+
+function buildReviseUserText(text, previous, clarifications, skipped) {
+  const parts = ['灵感原文：', '"""', text, '"""', '', '上一版提示词（需要在此基础上修订）：', '"""', previous, '"""',
+    '', '用户在访谈里表达的修改意见：', clarificationsToText(clarifications)];
+  if (skipped) parts.push('', '说明：用户没有回答完全部问题就要求直接修改；请只依据以上已经明确的信息来修改，不要凭空改变用户没有提到的部分。');
+  parts.push('', '请输出修订后的完整提示词：把用户的不满之处改到位，没要求改的部分保持原样，不要只是换种说法重写整篇。');
+  return parts.join('\n');
+}
+
+function nextQuestionFrom(parsed, answeredCount) {
+  if (parsed && parsed.done === true) return null;
+  const raw = parsed && parsed.question && typeof parsed.question === 'object' && !Array.isArray(parsed.question)
+    ? parsed.question
+    : { question: parsed && parsed.question, options: parsed && parsed.options };
+  const cleaned = cleanQuestions([raw]);
+  if (!cleaned.length) {
+    throw new ApiError(502, '模型这次没有给出可用的问题，请再试一次。', 'no_questions');
+  }
+  return { id: 'q' + (answeredCount + 1), question: cleaned[0].question, options: cleaned[0].options };
 }
 
 function extractJson(text) {
@@ -678,7 +736,9 @@ export function apply(ctx) {
   }
 
   async function handleOptimize(request, res, body) {
-    const mode = body.mode === 'assess' ? 'assess' : body.mode === 'generate' ? 'generate' : null;
+    const mode = body.mode === 'assess' || body.mode === 'generate' || body.mode === 'revise-ask' || body.mode === 'revise'
+      ? body.mode
+      : null;
     if (!mode) throw new ApiError(400, '未知的优化方式。', 'bad_mode');
     if (typeof body.text !== 'string' || !body.text.trim()) {
       throw new ApiError(400, '灵感原文是空的，先记下点什么吧。', 'empty_text');
@@ -687,33 +747,43 @@ export function apply(ctx) {
     const model = cleanModelPayload(body.model);
     const clarifications = cleanClarifications(body.clarifications);
     const skipped = body.skipped === true;
+    const previous = typeof body.previous === 'string' ? body.previous.trim().slice(0, MAX_PROMPT_TEXT) : '';
+    if ((mode === 'revise-ask' || mode === 'revise') && !previous) {
+      throw new ApiError(400, '缺少要修改的那一版提示词。请重新打开提示词后再试。', 'missing_previous');
+    }
     const controller = new AbortController();
     const onClose = () => {
       if (!res.writableEnded) controller.abort();
     };
     res.on('close', onClose);
     try {
-      const previous = typeof body.previous === 'string' ? body.previous.trim().slice(0, 20000) : '';
-      if (mode === 'assess') {
-        const raw = await runCompletion(ctx, model, ASSESS_SYSTEM, buildAssessUserText(text, clarifications, skipped), {
-          signal: controller.signal,
-        });
-        const parsed = extractJson(raw);
-        if (!parsed || !Array.isArray(parsed.questions)) {
-          throw new ApiError(502, '模型这次没有给出可用的问题，请再试一次。', 'no_questions');
-        }
-        const questions = cleanQuestions(parsed.questions);
-        if (questions.length) {
-          if (!controller.signal.aborted) sendJson(res, 200, { kind: 'ask', questions });
+      if (mode === 'assess' || mode === 'revise-ask') {
+        const maxRounds = mode === 'assess' ? GRILL_MAX_ROUNDS : REVISE_MAX_ROUNDS;
+        const answered = clarifications.length;
+        if (answered >= maxRounds) {
+          if (!controller.signal.aborted) sendJson(res, 200, { kind: 'ready', round: answered, maxRounds });
           return;
         }
-        // The model judged that the idea is already specific enough. Continue
-        // straight into writing the prompt, so a complete thought takes only
-        // one click and one request from the user's point of view.
+        const system = mode === 'assess' ? GRILL_SYSTEM : REVISE_ASK_SYSTEM;
+        const userText = mode === 'assess'
+          ? buildGrillUserText(text, clarifications, answered, maxRounds)
+          : buildReviseAskUserText(text, previous, clarifications, answered, maxRounds);
+        const raw = await runCompletion(ctx, model, system, userText, { signal: controller.signal });
+        const parsed = extractJson(raw);
+        const question = nextQuestionFrom(parsed, answered);
+        if (controller.signal.aborted) return;
+        if (question) {
+          sendJson(res, 200, { kind: 'ask', question, round: answered + 1, maxRounds });
+          return;
+        }
+        sendJson(res, 200, { kind: 'ready', round: answered, maxRounds });
+        return;
       }
-      const raw = await runCompletion(ctx, model, PROMPT_SYSTEM, buildPromptUserText(text, clarifications, skipped, previous), {
-        signal: controller.signal,
-      });
+      const system = mode === 'generate' ? PROMPT_SYSTEM : REVISE_SYSTEM;
+      const userText = mode === 'generate'
+        ? buildPromptUserText(text, clarifications, skipped)
+        : buildReviseUserText(text, previous, clarifications, skipped);
+      const raw = await runCompletion(ctx, model, system, userText, { signal: controller.signal });
       const promptText = cleanPromptOutput(raw);
       if (!promptText) throw new ApiError(502, '模型没有写出提示词内容，请再试一次。', 'empty_prompt');
       if (!controller.signal.aborted) sendJson(res, 200, { kind: 'prompt', text: promptText });
