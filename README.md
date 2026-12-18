@@ -32,9 +32,37 @@
 
 ## 安装
 
-本目录本身就是一个完整的插件包。在 DSH 里把 `F:\DSH\default-workspace\inspiration-wall` 作为本地插件包目录安装到当前 profile 即可（Plugin Manager 的本地目录安装，或在对话里让 Agent 调用 `plugin_manager` 的 `install_bundle`）。不需要 `npm install`、构建步骤或额外 API Key。
+适用环境：**DeepSeek Harness 桌面版**（本插件在 0.3.0-rc.3 上开发与验证）。不需要 `npm install`、构建步骤或额外 API Key；优化提示词用的是你 DSH 里已经配置好的模型。
 
-安装后左侧栏会出现一个黄色的便签图标「灵感妙记墙」，点它就在主区域打开整面墙。
+### 方式一：直接从 GitHub 安装
+
+1. 打开 DeepSeek Harness，点左侧栏的「插件」。
+2. 点右上角「+ 添加插件」→「安装第三方插件」。
+3. 在输入框里粘贴仓库地址 `https://github.com/Urbaniron618/dsh-inspiration-wall`，点「安装」。
+4. 等安装完成，左侧栏会出现黄色的便签图标「**灵感妙记墙**」，点它就能打开整面墙。
+
+> 安装第三方插件需要这台电脑能访问 GitHub；访问不了时配好代理再试，或改用下面的本地目录方式。
+
+### 方式二：用本地目录安装
+
+1. 在本页点「Code → Download ZIP」下载并解压；或执行 `git clone https://github.com/Urbaniron618/dsh-inspiration-wall.git`。得到的是包含 `package.json` 的那个文件夹。
+2. 在 DSH 里点「插件」→「+ 添加插件」→「安装第三方插件」。
+3. 把文件夹的**完整绝对路径**粘进输入框，点「安装」。
+   - Windows 例：`C:\Users\你的用户名\Downloads\dsh-inspiration-wall-main`
+   - macOS 例：`/Users/你的用户名/Downloads/dsh-inspiration-wall-main`
+4. 左侧栏出现「**灵感妙记墙**」后即可使用。
+
+> 本地目录安装指向这个文件夹，之后请不要移动或删除它；用 `git clone` 的话，更新只需在该文件夹里 `git pull`。
+
+### 方式三：交给 DSH 的 Agent
+
+也可以直接对 DSH 里的 Agent 说：
+
+> 把 `https://github.com/Urbaniron618/dsh-inspiration-wall` 安装成 DSH 插件
+
+或者把它换成你克隆到本机的文件夹绝对路径。Agent 会调用插件管理器完成安装。
+
+首次使用前，请确认 DSH 里已经配置了一个可用的模型（底部状态栏的模型选择器）；本插件不提供自己的 API Key。
 
 ## 模型
 
@@ -48,7 +76,7 @@
 
 ## 数据位置
 
-- 主数据：`<DSH_HOME 或 ~/.dsh>/inspiration-wall/wall.json`（在本机即 `C:\Users\lenovo\.dsh\inspiration-wall\wall.json`）。第一次打开墙并修改后才会创建。写入是原子的，并按版本号避免并发覆盖。
+- 主数据：`<DSH_HOME 或 ~/.dsh>/inspiration-wall/wall.json`（Windows 上通常是 `%USERPROFILE%\.dsh\inspiration-wall\wall.json`）。第一次打开墙并修改后才会创建。写入是原子的，并按版本号避免并发覆盖。
 - 修改即时保存；保存失败时界面会提示。
 - 右上角「导出」可随时备份全部数据；导入同一份 JSON 可恢复。没有云同步，也不会上传到本插件自己的服务器（本插件没有服务器）。
 - 卸载或更新插件不会删除这份 `wall.json`。
